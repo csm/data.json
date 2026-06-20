@@ -1,0 +1,642 @@
+;; Copyright (c) Stuart Sierra, 2012. All rights reserved.  The use
+;; and distribution terms for this software are covered by the Eclipse
+;; Public License 1.0 (http://opensource.org/licenses/eclipse-1.0.php)
+;; which can be found in the file epl-v10.html at the root of this
+;; distribution.  By using this software in any fashion, you are
+;; agreeing to be bound by the terms of this license.  You must not
+;; remove this notice, or any other, from this software.
+
+;; Clojurust (cljrs) port of clojure.data.json.
+;;
+;; This is the SYNCHRONOUS core engine: a pure-Clojure JSON reader/writer
+;; with no host (JVM) dependencies. Because clojurust has no synchronous
+;; java.io.Reader/Writer, input is modeled with the `JSONReader` protocol
+;; (string-backed here; a channel-backed reader lives in
+;; clojure.data.json.async) and output with the `JSONAppender` protocol
+;; over an in-memory accumulator (clojurust has no StringBuilder).
+;;
+;; Notable deviations from the JVM original (all intentional, see PLAN):
+;;  - Writer dispatch is a predicate `cond` rather than a protocol extended
+;;    onto host classes (clojurust has no confirmed :default protocol impl).
+;;  - JVM-only writers (UUID/Instant/Date/sql.Date/BigInteger/boxed numbers)
+;;    and the char-array fast paths are dropped.
+;;  - Errors are thrown via `ex-info`; clojure.pprint is replaced by a
+;;    simplified indent-based pprint.
+
+(ns clojure.data.json
+  (:refer-clojure :exclude [read])
+  (:require [clojure.string :as str]))
+
+;;; ERRORS
+
+(defn- throw-json [msg]
+  (throw (ex-info msg {:type :json/error})))
+
+(defn- throw-eof [msg]
+  (throw (ex-info msg {:type :json/eof})))
+
+;;; READER ABSTRACTION
+;;
+;; Replaces java.io.PushbackReader. -read-char returns an int codepoint or
+;; -1 at EOF; -unread-char pushes one char back; -remaining returns the rest
+;; of the input as a String (used by on-extra-throw-remaining).
+
+(defprotocol JSONReader
+  (-read-char [r])
+  (-unread-char [r c])
+  (-remaining [r]))
+
+(defn string-reader
+  "A JSONReader backed by an in-memory string. Chars are materialized into a
+  vector for O(1) indexed access (a Rust String is UTF-8, so codepoint
+  indexing would otherwise be O(n))."
+  [s]
+  (let [cs  (vec s)
+        len (count cs)
+        pos (volatile! 0)]
+    (reify JSONReader
+      (-read-char [_]
+        (let [p @pos]
+          (if (< p len)
+            (do (vreset! pos (inc p))
+                (int (nth cs p)))
+            -1)))
+      (-unread-char [_ _c]
+        (vswap! pos dec)
+        nil)
+      (-remaining [_]
+        (apply str (subvec cs @pos))))))
+
+;;; CODEPOINT HELPERS
+
+(defmacro codepoint [c]
+  (int c))
+
+(defn- codepoint-clause [[test result]]
+  (cond (list? test)
+        [(map int test) result]
+        (= test :whitespace)
+        ['(9 10 13 32) result]
+        (= test :js-separators)
+        ['(8232 8233) result]            ; U+2028 U+2029
+        :else
+        [(int test) result]))
+
+(defmacro codepoint-case [e & clauses]
+  `(case ~e
+     ~@(mapcat codepoint-clause (partition 2 clauses))
+     ~@(when (odd? (count clauses))
+         [(last clauses)])))
+
+;;; HEX (pure cljrs; clojurust bootstrap has no Integer/parseInt or toHexString)
+
+(def ^:private hex-chars "0123456789abcdef")
+
+(defn- hex-val [c]
+  ;; c is an int codepoint of a hex digit
+  (cond (and (<= 48 c) (<= c 57)) (- c 48)          ; 0-9
+        (and (<= 97 c) (<= c 102)) (+ 10 (- c 97))  ; a-f
+        (and (<= 65 c) (<= c 70)) (+ 10 (- c 65))   ; A-F
+        :else (throw-json (str "JSON error (invalid hex digit): " (char c)))))
+
+(defn- int->hex [n]
+  ;; n is a non-negative int
+  (if (zero? n)
+    "0"
+    (loop [n n, acc ()]
+      (if (zero? n)
+        (apply str acc)
+        (recur (quot n 16)
+               (cons (nth hex-chars (rem n 16)) acc))))))
+
+;;; READER
+
+(defn- read-hex-char [stream]
+  ;; Head of the stream is AFTER the initial "\u". Reads four hex chars.
+  (let [a (-read-char stream)
+        b (-read-char stream)
+        c (-read-char stream)
+        d (-read-char stream)]
+    (when (or (neg? a) (neg? b) (neg? c) (neg? d))
+      (throw-eof "JSON error (end-of-file inside Unicode character escape)"))
+    (char (+ (* 4096 (hex-val a))
+             (* 256 (hex-val b))
+             (* 16 (hex-val c))
+             (hex-val d)))))
+
+(defn- read-escaped-char [stream]
+  ;; Head of the stream is AFTER the initial backslash.
+  (let [c (-read-char stream)]
+    (when (neg? c)
+      (throw-eof "JSON error (end-of-file inside escaped char)"))
+    (codepoint-case c
+      (\" \\ \/) (char c)
+      \b (char 8)                        ; backspace
+      \f (char 12)                       ; formfeed
+      \n (char 10)                       ; newline
+      \r (char 13)                       ; return
+      \t (char 9)                        ; tab
+      \u (read-hex-char stream))))
+
+(defn- read-quoted-string [stream]
+  ;; Head of the stream is AFTER the opening quotation mark.
+  (loop [acc []]
+    (let [c (-read-char stream)]
+      (cond
+        (neg? c) (throw-eof "JSON error (end-of-file inside string)")
+        (= c (codepoint \")) (apply str acc)
+        (= c (codepoint \\)) (recur (conj acc (read-escaped-char stream)))
+        :else (recur (conj acc (char c)))))))
+
+(defn- read-integer [string]
+  (or (parse-long string)
+      (bigint string)))
+
+(defn- read-decimal [string bigdec?]
+  (if bigdec?
+    (bigdec string)
+    (parse-double string)))
+
+(defn- read-number [stream bigdec?]
+  (let [buffer (volatile! [])
+        append (fn [c] (vswap! buffer conj (char c)))
+        decimal?
+        (loop [stage :minus]
+          (let [c (-read-char stream)]
+            (case stage
+              :minus
+              (codepoint-case c
+                \- (do (append c) (recur :int-zero))
+                \0 (do (append c) (recur :frac-point))
+                (\1 \2 \3 \4 \5 \6 \7 \8 \9) (do (append c) (recur :int-digit))
+                (throw-json "JSON error (invalid number literal)"))
+              :int-zero
+              (codepoint-case c
+                \0 (do (append c) (recur :frac-point))
+                (\1 \2 \3 \4 \5 \6 \7 \8 \9) (do (append c) (recur :int-digit))
+                (throw-json "JSON error (invalid number literal)"))
+              :int-digit
+              (codepoint-case c
+                (\0 \1 \2 \3 \4 \5 \6 \7 \8 \9) (do (append c) (recur :int-digit))
+                \. (do (append c) (recur :frac-first))
+                (\e \E) (do (append c) (recur :exp-symbol))
+                :whitespace (do (-unread-char stream c) false)
+                (\, \] \}) (do (-unread-char stream c) false)
+                -1 false
+                (throw-json "JSON error (invalid number literal)"))
+              :frac-point
+              (codepoint-case c
+                \. (do (append c) (recur :frac-first))
+                (\e \E) (do (append c) (recur :exp-symbol))
+                :whitespace (do (-unread-char stream c) false)
+                (\, \] \}) (do (-unread-char stream c) false)
+                -1 false
+                (throw-json "JSON error (invalid number literal)"))
+              :frac-first
+              (codepoint-case c
+                (\0 \1 \2 \3 \4 \5 \6 \7 \8 \9) (do (append c) (recur :frac-digit))
+                (throw-json "JSON error (invalid number literal)"))
+              :frac-digit
+              (codepoint-case c
+                (\0 \1 \2 \3 \4 \5 \6 \7 \8 \9) (do (append c) (recur :frac-digit))
+                (\e \E) (do (append c) (recur :exp-symbol))
+                :whitespace (do (-unread-char stream c) true)
+                (\, \] \}) (do (-unread-char stream c) true)
+                -1 true
+                (throw-json "JSON error (invalid number literal)"))
+              :exp-symbol
+              (codepoint-case c
+                (\- \+) (do (append c) (recur :exp-first))
+                (\0 \1 \2 \3 \4 \5 \6 \7 \8 \9) (do (append c) (recur :exp-digit)))
+              :exp-first
+              (codepoint-case c
+                (\0 \1 \2 \3 \4 \5 \6 \7 \8 \9) (do (append c) (recur :exp-digit))
+                (throw-json "JSON error (invalid number literal)"))
+              :exp-digit
+              (codepoint-case c
+                (\0 \1 \2 \3 \4 \5 \6 \7 \8 \9) (do (append c) (recur :exp-digit))
+                :whitespace (do (-unread-char stream c) true)
+                (\, \] \}) (do (-unread-char stream c) true)
+                -1 true
+                (throw-json "JSON error (invalid number literal)")))))
+        s (apply str @buffer)]
+    (if decimal?
+      (read-decimal s bigdec?)
+      (read-integer s))))
+
+(def -read)
+
+(defn- next-token [stream]
+  (loop [c (-read-char stream)]
+    (if (< 32 c)
+      (int c)
+      (codepoint-case (int c)
+        :whitespace (recur (-read-char stream))
+        c))))
+
+(defn- read-array [stream options]
+  ;; Head of the stream is AFTER the opening bracket.
+  (let [c (int (next-token stream))]
+    (codepoint-case c
+      \] []
+      \, (throw-json "JSON error (invalid array)")
+      -1 (throw-eof "JSON error (EOF in array)")
+      (do
+        (-unread-char stream c)
+        (loop [result (transient [])]
+          (let [r (conj! result (-read stream true nil options))]
+            (codepoint-case (int (next-token stream))
+              \] (persistent! r)
+              \, (recur r)
+              -1 (throw-eof "JSON error (EOF in array)")
+              (throw-json "JSON error (invalid array)"))))))))
+
+(defn- read-key [stream]
+  (let [c (int (next-token stream))]
+    (if (= c (codepoint \"))
+      (let [key (read-quoted-string stream)]
+        (if (= (codepoint \:) (int (next-token stream)))
+          key
+          (throw-json "JSON error (missing `:` in object)")))
+      (if (= c (codepoint \}))
+        nil
+        (if (= c -1)
+          (throw-eof "JSON error (EOF in object)")
+          (throw-json (str "JSON error (non-string key in object), found `"
+                           (char c) "`, expected `\"`")))))))
+
+(defn- read-object [stream options]
+  ;; Head of the stream is AFTER the opening brace.
+  (let [key-fn (get options :key-fn)
+        value-fn (get options :value-fn)]
+    (loop [result (transient {})]
+      (if-let [key (read-key stream)]
+        (let [key (if key-fn (key-fn key) key)
+              value (-read stream true nil options)
+              r (if value-fn
+                  (let [out-value (value-fn key value)]
+                    (if (not (= value-fn out-value))
+                      (assoc! result key out-value)
+                      result))
+                  (assoc! result key value))]
+          (codepoint-case (int (next-token stream))
+            \, (recur r)
+            \} (persistent! r)
+            -1 (throw-eof "JSON error (EOF in object)")
+            (throw-json "JSON error (missing entry in object)")))
+        (let [r (persistent! result)]
+          (if (empty? r)
+            r
+            (throw-json "JSON error empty entry in object is not allowed")))))))
+
+(defn- -read
+  [stream eof-error? eof-value options]
+  (let [c (int (next-token stream))]
+    (codepoint-case c
+      (\- \0 \1 \2 \3 \4 \5 \6 \7 \8 \9)
+      (do (-unread-char stream c)
+          (read-number stream (:bigdec options)))
+
+      \" (read-quoted-string stream)
+
+      \n (if (and (= (codepoint \u) (-read-char stream))
+                  (= (codepoint \l) (-read-char stream))
+                  (= (codepoint \l) (-read-char stream)))
+           nil
+           (throw-json "JSON error (expected null)"))
+
+      \t (if (and (= (codepoint \r) (-read-char stream))
+                  (= (codepoint \u) (-read-char stream))
+                  (= (codepoint \e) (-read-char stream)))
+           true
+           (throw-json "JSON error (expected true)"))
+
+      \f (if (and (= (codepoint \a) (-read-char stream))
+                  (= (codepoint \l) (-read-char stream))
+                  (= (codepoint \s) (-read-char stream))
+                  (= (codepoint \e) (-read-char stream)))
+           false
+           (throw-json "JSON error (expected false)"))
+
+      \{ (read-object stream options)
+      \[ (read-array stream options)
+
+      (if (neg? c)
+        (if eof-error?
+          (throw-eof "JSON error (end-of-file)")
+          eof-value)
+        (throw-json (str "JSON error (unexpected character): " (char c)))))))
+
+(defn- -read1
+  [stream eof-error? eof-value options]
+  (let [val (-read stream eof-error? eof-value options)]
+    (if-let [extra-data-fn (:extra-data-fn options)]
+      (if (or eof-error? (not (identical? eof-value val)))
+        (let [c (-read-char stream)]
+          (if (neg? c)
+            val
+            (do
+              (-unread-char stream c)
+              (extra-data-fn val stream))))
+        val)
+      val)))
+
+(defn on-extra-throw
+  "Pass as :extra-data-fn to `read` or `read-str` to throw if data is found
+  after the first object."
+  [val rdr]
+  (throw (ex-info "Found extra data after json object" {:val val})))
+
+(defn on-extra-throw-remaining
+  "Pass as :extra-data-fn to `read` or `read-str` to throw if data is found
+  after the first object and return the remaining data in ex-data :remaining."
+  [val rdr]
+  (let [remaining (-remaining rdr)]
+    (throw (ex-info (str "Found extra data after json object: " remaining)
+                    {:val val :remaining remaining}))))
+
+(def default-read-options {:bigdec false
+                           :key-fn nil
+                           :value-fn nil})
+
+(defn read
+  "Reads a single item of JSON data from a JSONReader (or, for convenience, a
+  String). Options are key-value pairs, valid options are :eof-error?,
+  :eof-value, :bigdec, :key-fn, :value-fn, :extra-data-fn (see the JVM
+  data.json docs)."
+  [reader & opts]
+  (let [options (apply hash-map opts)
+        rdr (if (string? reader) (string-reader reader) reader)]
+    (-read1 rdr
+            (get options :eof-error? true)
+            (get options :eof-value)
+            (merge default-read-options options))))
+
+(defn read-str
+  "Reads one JSON value from input String. Options are the same as for read."
+  [string & opts]
+  (let [options (apply hash-map opts)]
+    (-read1 (string-reader string)
+            (get options :eof-error? true)
+            (get options :eof-value)
+            (merge default-read-options options))))
+
+;;; OUTPUT ABSTRACTION
+;;
+;; Replaces java.io.Writer / Appendable / StringBuilder. -append takes a
+;; String or a char; -result returns the accumulated String.
+
+(defprotocol JSONAppender
+  (-append [out s])
+  (-result [out]))
+
+(defn string-appender []
+  (let [acc (volatile! (transient []))]
+    (reify JSONAppender
+      (-append [_ s]
+        (vswap! acc conj! (str s))
+        nil)
+      (-result [_]
+        (str/join (persistent! @acc))))))
+
+;;; WRITER
+
+(defn- default-write-key-fn [x]
+  (cond (keyword? x) (name x)
+        (symbol? x) (name x)
+        (nil? x) (throw-json "JSON object properties may not be nil")
+        :else (str x)))
+
+(defn- default-value-fn [k v] v)
+
+(def -write)
+
+(defn- ->hex-string [out cp]
+  (let [cpl (long cp)]
+    (-append out "\\u")
+    (cond
+      (< cpl 16) (-append out "000")
+      (< cpl 256) (-append out "00")
+      (< cpl 4096) (-append out "0"))
+    (-append out (int->hex cp))))
+
+(def ^:private codepoint-decoder
+  (mapv (fn [i]
+          (codepoint-case i
+            \" 1 \\ 1 \/ 2
+            8 3 12 4 10 5 13 6 9 7
+            (if (< i 32) 8 0)))
+        (range 128)))
+
+(defn- slow-write-string [cs out options]
+  ;; cs is a vector of chars
+  (let [decoder codepoint-decoder
+        slash (get options :escape-slash)
+        escape-js-separators (get options :escape-js-separators)
+        escape-unicode (get options :escape-unicode)
+        n (count cs)]
+    (loop [i 0]
+      (when (< i n)
+        (let [cp (int (nth cs i))]
+          (if (< cp 128)
+            (case (nth decoder cp)
+              0 (-append out (char cp))
+              1 (do (-append out (char 92)) (-append out (char cp)))
+              2 (-append out (if slash "\\/" "/"))
+              3 (-append out "\\b")
+              4 (-append out "\\f")
+              5 (-append out "\\n")
+              6 (-append out "\\r")
+              7 (-append out "\\t")
+              8 (->hex-string out cp))
+            (codepoint-case cp
+              :js-separators (if escape-js-separators
+                               (->hex-string out cp)
+                               (-append out (char cp)))
+              (if escape-unicode
+                (->hex-string out cp)
+                (-append out (char cp))))))
+        (recur (inc i))))))
+
+(defn- write-string [s out options]
+  (-append out (char 34))
+  (slow-write-string (vec s) out options)
+  (-append out (char 34)))
+
+(defn- write-indent [out options]
+  (let [indent-depth (:indent-depth options)]
+    (-append out (char 10))
+    (loop [i indent-depth]
+      (when (pos? i)
+        (-append out "  ")
+        (recur (dec i))))))
+
+(defn- write-object [m out options]
+  (let [key-fn (get options :key-fn)
+        value-fn (get options :value-fn)
+        indent (get options :indent)
+        opts (if indent
+               (assoc options :indent-depth (inc (get options :indent-depth 0)))
+               options)]
+    (-append out (char 123))
+    (when (and indent (seq m))
+      (write-indent out opts))
+    (loop [x (seq m), have-printed-kv false]
+      (when (seq x)
+        (let [entry (first x)
+              k (first entry)
+              v (second entry)
+              out-key (key-fn k)
+              out-value (value-fn k v)
+              nxt (next x)]
+          (when-not (string? out-key)
+            (throw-json "JSON object keys must be strings"))
+          (if (not (= value-fn out-value))
+            (do
+              (when have-printed-kv
+                (-append out (char 44))
+                (when indent
+                  (write-indent out opts)))
+              (write-string out-key out opts)
+              (-append out (char 58))
+              (when indent
+                (-append out (char 32)))
+              (-write out-value out opts)
+              (when (seq nxt)
+                (recur nxt true)))
+            (when (seq nxt)
+              (recur nxt have-printed-kv))))))
+    (when (and indent (seq m))
+      (write-indent out options)))
+  (-append out (char 125)))
+
+(defn- write-array [s out options]
+  (let [indent (get options :indent)
+        opts (if indent
+               (assoc options :indent-depth (inc (get options :indent-depth 0)))
+               options)]
+    (-append out (char 91))
+    (when (and indent (seq s))
+      (write-indent out opts))
+    (loop [x (seq s)]
+      (when (seq x)
+        (let [fst (first x)
+              nxt (next x)]
+          (-write fst out opts)
+          (when (seq nxt)
+            (-append out (char 44))
+            (when indent
+              (write-indent out opts))
+            (recur nxt)))))
+    (when (and indent (seq s))
+      (write-indent out options)))
+  (-append out (char 93)))
+
+(defn- nan-double? [x]
+  (not= x x))
+
+(defn- infinite-double? [x]
+  ;; literal-free infinity test: 2*inf = inf, but 2*finite != finite
+  ;; (NaN excluded because NaN != NaN makes the (= ...) below false)
+  (and (not (zero? x))
+       (not (nan-double? x))
+       (= x (* 2.0 x))))
+
+(defn- write-double [x out options]
+  (cond (infinite-double? x)
+        (throw-json "JSON error: cannot write infinite Double")
+        (nan-double? x)
+        (throw-json "JSON error: cannot write Double NaN")
+        :else
+        (-append out (str x))))
+
+(defn- write-named [x out options]
+  (write-string (name x) out options))
+
+(defn- -write [x out options]
+  (cond
+    (nil? x)        (-append out "null")
+    (boolean? x)    (-append out (str x))
+    (string? x)     (write-string x out options)
+    (keyword? x)    (write-named x out options)
+    (symbol? x)     (write-named x out options)
+    (ratio? x)      (-write (double x) out options)
+    (integer? x)    (-append out (str x))      ; long & bigint
+    (decimal? x)    (-append out (str x))      ; bigdec
+    (float? x)      (write-double x out options)
+    (map? x)        (write-object x out options)
+    (set? x)        (write-array x out options)
+    (sequential? x) (write-array x out options)
+    (seq? x)        (write-array x out options)
+    :else           ((:default-write-fn options) x out options)))
+
+(defn- default-write-fn [x out options]
+  (throw-json (str "Don't know how to write JSON of " (type x))))
+
+(def default-write-options {:escape-unicode true
+                            :escape-js-separators true
+                            :escape-slash true
+                            :key-fn default-write-key-fn
+                            :value-fn default-value-fn
+                            :default-write-fn default-write-fn
+                            :indent false
+                            :indent-depth 0})
+
+(defn write
+  "Write JSON-formatted output to a JSONAppender. Options are key-value pairs;
+  valid options are :escape-unicode, :escape-js-separators, :escape-slash,
+  :key-fn, :value-fn, :default-write-fn, :indent (see the JVM data.json docs).
+  Note: the JVM date/UUID writers are not available on clojurust."
+  [x out & opts]
+  (-write x out (merge default-write-options (apply hash-map opts)))
+  out)
+
+(defn write-str
+  "Converts x to a JSON-formatted string. Options are the same as write."
+  [x & opts]
+  (let [sa (string-appender)]
+    (-write x sa (merge default-write-options (apply hash-map opts)))
+    (-result sa)))
+
+;;; PRETTY-PRINTER
+;;
+;; clojure.pprint is not available on clojurust, so this is a simplified
+;; pretty-printer that delegates to the :indent writer and prints to *out*.
+
+(defn pprint
+  "Pretty-prints JSON representation of x to *out*. Options are the same as for
+  write except :value-fn, which is not honored specially here."
+  [x & opts]
+  (println (apply write-str x (concat opts [:indent true]))))
+
+;;; DEPRECATED APIs from 0.1.x
+
+(defn read-json
+  "DEPRECATED; replaced by read-str / read."
+  ([input] (read-json input true true nil))
+  ([input keywordize?] (read-json input keywordize? true nil))
+  ([input keywordize? eof-error? eof-value]
+   (let [key-fn (if keywordize? keyword identity)]
+     (if (string? input)
+       (read-str input :key-fn key-fn :eof-error? eof-error? :eof-value eof-value)
+       (read input :key-fn key-fn :eof-error? eof-error? :eof-value eof-value)))))
+
+(defn write-json
+  "DEPRECATED; replaced by 'write'."
+  [x out escape-unicode?]
+  (write x out :escape-unicode escape-unicode?))
+
+(defn json-str
+  "DEPRECATED; replaced by 'write-str'."
+  [x & options]
+  (apply write-str x options))
+
+(defn print-json
+  "DEPRECATED; replaced by 'write-str' + print."
+  [x & options]
+  (print (apply write-str x options)))
+
+(defn pprint-json
+  "DEPRECATED; replaced by 'pprint'."
+  [x & options]
+  (apply pprint x options))

@@ -1,0 +1,49 @@
+;; Runnable demo of the clojurust channel-first JSON API.
+;;
+;; Run from the repo root:
+;;   cljrs --ir-threshold 0 --jit-threshold 0 run \
+;;     --src-path src/main/cljrs examples/cljrs/jsonl_demo.cljrs
+;;
+;; (The --ir-threshold/--jit-threshold flags are required until the clojurust
+;;  IR/JIT miscompilation of case-heavy hot functions is fixed; see
+;;  KNOWN-ISSUES-CLJRS.md.)
+
+(ns jsonl-demo
+  (:require [clojure.data.json :as json]
+            [clojure.data.json.async :as jsona]
+            [clojure.core.async :as a :refer [take!]]))
+
+(defn ^:async drain
+  "Drain a channel into a vector (async)."
+  [ch]
+  (loop [acc []]
+    (let [v (await (take! ch))]
+      (if (nil? v) acc (recur (conj acc v))))))
+
+(defn ^:async -main [& _]
+  ;; 1. Plain synchronous core.
+  (println "read-str :" (pr-str (json/read-str "{\"a\":[1,2,3],\"b\":true}" :key-fn keyword)))
+  (println "write-str:" (json/write-str {:a 1 :b [2 3]} :indent false))
+
+  ;; 2. read-chan: parse one document from a char channel.
+  (let [v (await (take! (jsona/read-chan
+                          (jsona/string->char-chan "{\"hello\":\"world\"}")
+                          :key-fn keyword)))]
+    (println "read-chan:" (pr-str v)))
+
+  ;; 3. parse-jsonl: STREAMING JSON Lines, including a malformed line.
+  (let [jsonl "{\"id\":1,\"ok\":true}\n\n[1,2,3]\nnot json\n\"done\""
+        results (await (drain (jsona/parse-jsonl
+                                (jsona/string->line-chan jsonl)
+                                :key-fn keyword)))]
+    (println "parse-jsonl ->")
+    (doseq [r results]
+      (println "   " (pr-str r))))
+
+  ;; 4. write-jsonl + parse-jsonl round trip.
+  (let [vals    [{:a 1} [1 2 3] "x" 42 {:nested {:deep [true false]}}]
+        encoded (await (drain (jsona/write-jsonl vals)))
+        back    (await (drain (jsona/parse-jsonl
+                                (jsona/string->line-chan (apply str encoded))
+                                :key-fn keyword)))]
+    (println "write-jsonl round-trip equal:" (= vals back))))
