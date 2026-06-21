@@ -1,0 +1,134 @@
+;; Copyright (c) Stuart Sierra, 2012. All rights reserved.  The use
+;; and distribution terms for this software are covered by the Eclipse
+;; Public License 1.0 (http://opensource.org/licenses/eclipse-1.0.php)
+;; which can be found in the file epl-v10.html at the root of this
+;; distribution.
+
+;; Channel-first, forward-looking JSON IO for clojurust.
+;;
+;; clojurust has no synchronous java.io; its IO is async and channel-based
+;; (clojure.core.async + clojure.rust.io.async + clojure.rust.charset). This
+;; namespace layers a streaming API on top of the synchronous engine in
+;; clojure.data.json, reusing `read-str`/`write-str` per value/line.
+;;
+;; Highlights:
+;;   string->char-chan  - turn a string into a channel of chars (a utility that
+;;                        mirrors clojure.rust.io.async/char-chan for in-memory
+;;                        input)
+;;   read-chan          - parse a single JSON value from a char channel
+;;   parse-jsonl        - STREAMING JSONL: a channel of text lines -> a channel
+;;                        of parsed values (the showcase use case)
+;;   write-jsonl        - a seq of values -> newline-delimited JSON on a channel
+;;
+;; Channel consumers/producers use the clojurust async model: `^:async`
+;; functions (or `go` blocks) with `(await (take! ch))` / `(await (put! ch v))`.
+;; The blocking <!!/>!! variants are intentionally avoided (they deadlock in
+;; the tree-walking interpreter; see KNOWN-ISSUES-CLJRS.md).
+
+(ns clojure.data.json.async
+  (:require [clojure.data.json :as json]
+            [clojure.string :as str]
+            [clojure.core.async :as a :refer [chan go put! take! close!]]))
+
+(defn string->char-chan
+  "Returns a channel that yields each character of string s, then closes.
+  An in-memory analogue of clojure.rust.io.async/char-chan."
+  [s & [buf]]
+  (let [ch (chan (or buf 1024))]
+    (go
+      (doseq [c s]
+        (await (put! ch c)))
+      (close! ch))
+    ch))
+
+(defn string->line-chan
+  "Returns a channel that yields each line of string s (newline-split,
+  trailing newline removed), then closes. An in-memory analogue of
+  clojure.rust.io.async/line-chan."
+  [s & [buf]]
+  (let [ch (chan (or buf 1024))]
+    (go
+      (doseq [line (str/split-lines s)]
+        (await (put! ch line)))
+      (close! ch))
+    ch))
+
+(defn drain-to-string
+  "Drains a channel of chars (or strings) into a single string. Returns a
+  channel delivering the assembled string."
+  [ch]
+  (let [out (chan 1)]
+    (go
+      (loop [acc []]
+        (let [v (await (take! ch))]
+          (if (nil? v)
+            (do (await (put! out (apply str acc)))
+                (close! out))
+            (recur (conj acc v))))))
+    out))
+
+(defn read-chan
+  "Parses a single JSON value from a channel of characters (such as
+  clojure.rust.io.async/char-chan or string->char-chan). Returns a channel
+  delivering the parsed value. Options are the same as clojure.data.json/read-str.
+
+  This collects the channel's characters and runs the synchronous reader; it is
+  intended for a channel that carries exactly one JSON document."
+  [ch & opts]
+  (let [out (chan 1)]
+    (go
+      (let [s (await (take! (drain-to-string ch)))
+            v (apply json/read-str s opts)]
+        (await (put! out v))
+        (close! out)))
+    out))
+
+(defn parse-jsonl
+  "Streaming JSON Lines (https://jsonlines.org) parser.
+
+  Given `lines`, a channel that yields one JSON document per item (such as
+  clojure.rust.io.async/line-chan or string->line-chan), returns an output
+  channel that yields one parsed value per non-blank line and closes when the
+  input channel closes. Options are forwarded to clojure.data.json/read-str.
+
+  A line that fails to parse yields an error map
+  {:json/error <message> :json/line <line>} on the output channel rather than
+  throwing across the async boundary (mirrors the error?/ok? convention of
+  clojure.rust.io.async).
+
+  Limitation: a line whose JSON value is `null` is skipped, because core.async
+  channels cannot convey nil (nil is the closed-channel sentinel). This is the
+  same constraint core.async imposes on the JVM. Wrap values yourself if you
+  must distinguish a streamed null."
+  [lines & opts]
+  (let [out (chan 1024)]
+    (go
+      (loop []
+        (let [line (await (take! lines))]
+          (if (nil? line)
+            (close! out)
+            (do
+              (when-not (str/blank? line)
+                (let [v (try
+                          (apply json/read-str line opts)
+                          (catch Exception e
+                            {:json/error (str (ex-message e))
+                             :json/line line}))]
+                  ;; core.async channels cannot carry nil; a `null` line is skipped
+                  (when (some? v)
+                    (await (put! out v)))))
+              (recur))))))
+    out))
+
+(defn write-jsonl
+  "Writes a seq of values to a channel as JSON Lines (one write-str per value,
+  newline-delimited). Returns a channel that yields each encoded line and closes
+  when the input is exhausted. Options are forwarded to
+  clojure.data.json/write-str."
+  [values & opts]
+  (let [out (chan 1024)]
+    (go
+      (doseq [v values]
+        (await (put! out (str (apply json/write-str v opts) "\n"))))
+      (close! out))
+    out))
